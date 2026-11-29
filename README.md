@@ -1,6 +1,6 @@
 # Vehicle Signal Simulator
 
-[![CI](https://github.com/mitchee30/vechicle-sim/actions/workflows/ci.yml/badge.svg)](https://github.com/mitchee30/vechicle-sim/actions/workflows/ci.yml)
+[![CI](https://github.com/mitchee30/vehicle-sim/actions/workflows/ci.yml/badge.svg)](https://github.com/mitchee30/vehicle-sim/actions/workflows/ci.yml)
 
 A C++17 simulation of a car's signal path: sensor threads encode readings into CAN frames, the frames travel over a thread-safe ring buffer or a Linux virtual CAN bus (`vcan0`), a processor validates, filters and checks them against alert rules, and a separate terminal dashboard shows the live state over UDP.
 
