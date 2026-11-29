@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "Linux / GCC", os: ubuntu-24.04, cxx: g++ }
+          - { name: "Linux / Clang", os: ubuntu-24.04, cxx: clang++ }
+          - { name: "macOS / Apple Clang", os: macos-latest, cxx: clang++ }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DCMAKE_BUILD_TYPE=Release -DVSIM_WERROR=ON
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Unit and CLI tests
+        run: ctest --test-dir build -L "unit|cli" --output-on-failure
+      - name: Stress tests (10 s)
+        run: ctest --test-dir build -L stress --output-on-failure
+        env:
+          VSIM_STRESS_SECONDS: "10"
+      - name: Benchmark
+        run: ./build/vehicle_sim --benchmark --duration 3
+
+  thread-sanitizer:
+    name: ThreadSanitizer (60 s stress)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # TSan cannot map its shadow memory with the 32-bit ASLR entropy of
+      # recent Ubuntu kernels; 28 bits is the classic value.
+      - name: Lower ASLR entropy for TSan
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DVSIM_SANITIZER=thread -DVSIM_WERROR=ON
+      - name: Build
+        run: cmake --build build --parallel
+      - name: All tests under TSan
+        run: ctest --test-dir build --output-on-failure
+        env:
+          VSIM_STRESS_SECONDS: "60"
+          TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1
+
+  address-sanitizer:
+    name: AddressSanitizer + UBSan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DVSIM_SANITIZER=address -DVSIM_WERROR=ON
+      - name: Build
+        run: cmake --build build --parallel
+      - name: All tests under ASan/UBSan
+        run: ctest --test-dir build --output-on-failure
+        env:
+          VSIM_STRESS_SECONDS: "10"
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+
+  socketcan:
+    name: SocketCAN on vcan0
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create vcan0
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y can-utils "linux-modules-extra-$(uname -r)"
+          sudo modprobe vcan
+          sudo ip link add dev vcan0 type vcan
+          sudo ip link set up vcan0
+          ip -details link show vcan0
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DVSIM_WERROR=ON
+          cmake --build build --parallel
+      - name: SocketCAN tests (must run, not skip)
+        run: |
+          ./build/unit_tests --gtest_filter='SocketCanTest.*' | tee socketcan.log
+          if grep -q "SKIPPED" socketcan.log; then echo "::error::SocketCAN tests were skipped"; exit 1; fi
+      - name: Run the simulator on vcan0 and capture traffic
+        run: |
+          candump -t d -n 20 vcan0 > candump.log &
+          ./build/vehicle_sim --bus vcan --duration 3 --rate-scale 20 --no-udp --quiet | tee run.log
+          wait
+          cat candump.log
+          grep -E "RESULT bus=socketcan .* crc=0 " run.log

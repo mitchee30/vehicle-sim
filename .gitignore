@@ -1,1 +1,5 @@
 build/
+build-*/
+compile_commands.json
+*.csv
+.DS_Store
