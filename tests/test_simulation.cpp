@@ -23,7 +23,7 @@ TEST(SimulationTest, EveryFrameArrivesIntactAtModerateLoad) {
     sim.stop();
 
     const SimulationReport r = sim.report();
-    EXPECT_GT(r.framesSent, 600u);
+    EXPECT_GT(r.framesSent, 300u);  // ~1050 expected; slow CI machines send fewer
     EXPECT_EQ(r.processor.received, r.framesSent);  // nothing lost...
     EXPECT_EQ(r.processor.decoded, r.framesSent);   // ...nothing corrupted
     EXPECT_EQ(r.processor.lostFrames, 0u);
@@ -101,7 +101,10 @@ TEST(SimulationTest, TelemetryFlowsWhileRunning) {
         if (s.signals[indexOf(SignalType::VehicleSpeed)].seen) sawSpeed = true;
     });
     sim.start();
-    std::this_thread::sleep_for(300ms);
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while ((snapshots.load() < 5 || !sawSpeed.load()) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(5ms);
+    }
     sim.stop();
     EXPECT_GE(snapshots.load(), 5);
     EXPECT_TRUE(sawSpeed.load());

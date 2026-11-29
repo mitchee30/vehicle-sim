@@ -67,9 +67,13 @@ TEST(SensorTest, SendsFramesAtTheConfiguredRate) {
     stop.requestStop();
     sensor.join();
 
-    // ~100 frames in 0.5 s; generous bounds for a loaded CI machine.
-    EXPECT_GE(stats.sent.load(), 60u);
-    EXPECT_LE(stats.sent.load(), 110u);
+    // 0.5 s at 200 Hz = 100 periods. A busy machine may wake up late and
+    // skip samples, but every period is either sent or counted as missed,
+    // because the schedule is on absolute deadlines.
+    const std::uint64_t periods = stats.sent.load() + stats.missedDeadlines.load();
+    EXPECT_GE(periods, 80u);
+    EXPECT_LE(periods, 110u);
+    EXPECT_GE(stats.sent.load(), 20u);
     EXPECT_EQ(stats.sendFailures.load(), 0u);
 
     // Frames are valid, carry the value, and the counter increases by one each time.

@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <thread>
 #include <vector>
 
@@ -215,12 +216,18 @@ TEST(ProcessorTest, RunPublishesTelemetryPeriodically) {
     ProcessorConfig config = testConfig();
     config.telemetryPeriod = std::chrono::milliseconds(20);
     Processor processor(config);
-    int snapshots = 0;
+    std::atomic<int> snapshots{0};  // written by the processor thread, read here
     processor.setTelemetryHandler([&](const TelemetrySnapshot&) { ++snapshots; });
 
+    // No frames at all: the processor must keep reporting (e.g. "stale")
+    // even when the bus is silent. Wait for 3 snapshots rather than
+    // sleeping a fixed time - CI machines (macOS especially) oversleep.
     std::thread consumer([&] { processor.run(bus); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));  // no frames at all
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (snapshots.load() < 3 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
     bus.close();
     consumer.join();
-    EXPECT_GE(snapshots, 3);  // keeps reporting (e.g. "stale") even when the bus is silent
+    EXPECT_GE(snapshots.load(), 3);
 }
