@@ -1,0 +1,18 @@
+Running main() from build-tsan/_deps/googletest-src/googletest/src/gtest_main.cc
+[==========] Running 3 tests from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 3 tests from StressTest
+[ RUN      ] StressTest.RingBufferManyProducersManyConsumers
+ring buffer: produced 387787560, consumed 14605756, dropped 373181804
+[       OK ] StressTest.RingBufferManyProducersManyConsumers (300002 ms)
+[ RUN      ] StressTest.FullPipelineUnderOverload
+pipeline: 300.0 s, sent 136954030, processed 8958351, dropped 127995679, 29857 frames/s
+[       OK ] StressTest.FullPipelineUnderOverload (300038 ms)
+[ RUN      ] StressTest.RepeatedStartStop
+[       OK ] StressTest.RepeatedStartStop (165 ms)
+[----------] 3 tests from StressTest (600207 ms total)
+
+[----------] Global test environment tear-down
+[==========] 3 tests from 1 test suite ran. (600208 ms total)
+[  PASSED  ] 3 tests.
+exit 0
