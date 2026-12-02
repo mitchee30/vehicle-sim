@@ -1,105 +1,94 @@
-# Vehicle Signal Simulator — Design
+# Design notes
 
-## 1. Goal
+Notes on how vehicle-sim is put together and why. The README covers how to build and run it.
 
-Simulate the in-vehicle data path of a modern car: sensors produce readings, the readings travel over a CAN bus, a receiving ECU validates, filters and checks them against alert rules, and a dashboard displays the result live. The project exercises multithreading, inter-thread communication, Linux networking (SocketCAN, UDP), embedded-style data encoding and test-driven C++17.
-
-## 2. Architecture
+## Threads
 
 ```
-  sensor threads           bus                  processor thread             separate process
- +---------------+                          +------------------------+
- | speed   10 Hz |--+    +-------------+    | 1. decode, check CRC   |  UDP, 10 Hz  +-------------------+
- | rpm     10 Hz |--+--->| ring buffer |--->| 2. counter gap check   |------------->| vehicle_dashboard |
- | battery  1 Hz |--+    |  or vcan0   |    | 3. measure latency     |              +-------------------+
- +---------------+       +-------------+    | 4. moving average      |
-           CAN frames (8 bytes)             | 5. alerts + hysteresis |---> stdout, CSV log
-                                            +------------------------+
+speed sensor ─┐
+rpm sensor ───┼──> bus (ring buffer or vcan0) ──> processor ──> UDP ──> vehicle_dashboard
+battery ──────┘                                       └──> stdout alerts, CSV log
 ```
 
-| Module | Files | Responsibility |
-| --- | --- | --- |
-| Signals | `vehicle_signal.h` | Signal types, names, units, monotonic clock |
-| CAN codec | `can_frame.h` | Encode a reading into an 8-byte CAN frame; decode and validate (CRC-8, length, id) |
-| Ring buffer | `ring_buffer.h` | Bounded, thread-safe, drop-oldest FIFO |
-| Bus | `can_bus.h`, `socketcan_bus.h` | Transport interface; in-process ring buffer or Linux SocketCAN |
-| Sensors | `sensors.h` | Driving scenario, Gaussian noise, fixed-rate sensor threads |
-| Filter | `filter.h` | O(1) moving average |
-| Alerts | `alert.h` | Limits and hysteresis state machine |
-| Processor | `processor.h` | The receiving ECU: the five steps above, statistics, telemetry |
-| Latency | `latency_histogram.h` | Constant-memory percentile tracking |
-| Telemetry | `telemetry.h`, `udp.h`, `dashboard.h` | Text snapshot protocol over UDP, terminal rendering |
-| Wiring | `simulation.h`, `options.h`, `main.cpp`, `dashboard_main.cpp` | Thread lifecycle, CLI, the two programs |
+- 3 sensor threads produce frames, 1 processor thread consumes them.
+- Each piece of data has one owner. The processor's state is only touched by the processor thread, and every callback (alerts, telemetry, logging) runs on that thread, so printing doesn't need a lock. Across threads there's only the ring buffer (mutex) and the sensors' counters (atomics).
 
-## 3. CAN frame format
+## Sensor timing
 
-Each signal has its own 11-bit identifier. All frames have 8 data bytes; multi-byte fields are little-endian.
+A sensor sleeps until `deadline`, then does `deadline += period`. With `sleep_for(period)` instead, each loop's own run time gets added on top and a 10 Hz sensor slowly turns into 9.9 Hz. If a thread wakes up more than one period late (machine too busy), it skips the samples it missed and counts them, rather than sending a burst to catch up.
 
-| Byte | Content |
-| --- | --- |
-| 0–1 | Value as a scaled 16-bit integer: speed unsigned 0.01 km/h/bit, rpm unsigned 0.25 rpm/bit, battery signed 0.1 °C/bit. Out-of-range values saturate. |
-| 2 | Rolling counter, +1 per sample, wraps 255 → 0 |
-| 3 | CRC-8/SAE-J1850 (poly 0x1D, init 0xFF, xor-out 0xFF) over the id and bytes 0–2, 4–7 |
-| 4–7 | Sender timestamp, µs, low 32 bits of the monotonic clock |
+Sensors sleep on a condition variable (`StopSignal`) instead of a plain sleep, so stopping is instant. Otherwise the 1 Hz battery sensor could take up to a second to notice.
 
-| Signal | CAN id | Rate |
-| --- | --- | --- |
-| vehicle_speed | 0x100 | 10 Hz |
-| engine_rpm | 0x101 | 10 Hz |
-| battery_temp | 0x102 | 1 Hz |
+## CAN frames
 
-The counter + CRC pair mirrors the AUTOSAR E2E protection used for safety-relevant signals: the CRC catches corruption, the counter catches lost, repeated or stale frames. The 8-bit counter detects up to 255 consecutive losses; longer gaps alias (reported as fewer losses), which is why bus-level drop counters are kept as well.
+A classic CAN frame has 8 data bytes. A `double` would fill the whole frame, so values are scaled to 16-bit integers the way real ECUs do it (a DBC file normally defines the scale). Out-of-range values clamp to the min/max instead of wrapping around.
 
-## 4. Thread model
+- The CRC catches corrupted frames. It also covers the CAN ID, so a frame with the right data under the wrong ID is rejected too.
+- The counter catches lost or repeated frames. It's a `uint8_t`, so 255 + 1 wraps to 0 and the subtraction still works. It can't tell 256 lost frames from none, which is one reason the bus keeps its own drop count.
 
-- **Producers:** one thread per sensor. Timing uses absolute deadlines (`deadline += period; wait_until(deadline)`), so the rate does not drift with the loop's own run time. A thread that wakes more than one period late skips the missed samples and counts them.
-- **Consumer:** one processor thread. It blocks on the bus with a 20 ms timeout so telemetry (including "stale" flags) keeps flowing when the bus is silent.
-- **Synchronisation:** the ring buffer holds one `std::mutex`; a `std::condition_variable` wakes the consumer, so it never busy-waits. Statistics written by sensor threads and read by `main` are `std::atomic`. Everything else is owned by exactly one thread — the processor's state is only touched by the processor thread, and every handler (alerts, telemetry, logging) runs there, so stdout needs no lock.
-- **Full buffer policy:** drop the oldest frame. A sensor must never block, and a fresh reading is worth more than a stale one. Drops are counted, never silent.
-- **Stopping:** `StopSignal` combines an atomic flag (cheap check in tight loops) with a condition variable (so a 1 Hz sensor wakes immediately instead of finishing a 1 s sleep). `SIGINT`/`SIGTERM` only set a `volatile sig_atomic_t`; `main` notices and calls `Simulation::stop()`.
-- **Shutdown order:** stop and join the sensors → close the bus → the processor drains what is still queued and exits → join it. Closing before the sensors are joined would turn their last frames into send failures; joining the processor before closing would deadlock.
+This counter + CRC pair is the same idea as AUTOSAR E2E protection.
 
-## 5. Alert rules
+## Ring buffer
 
-Alerts are evaluated on the filtered value, so one noisy sample cannot raise them. Each rule has a raise and a lower clear threshold (hysteresis), so a value hovering at the limit does not toggle the alert.
+Fixed size, allocated once, used as a circle (`head` and `count`), so push and pop are O(1). The first version used a `std::vector` with `erase(begin())`, which is O(n) per pop and grows without limit.
 
-| Signal | Raise when filtered value > | Clear when < | Filter window |
-| --- | --- | --- | --- |
-| vehicle_speed | 200 km/h | 195 km/h | 5 samples (0.5 s) |
-| engine_rpm | 6500 rpm | 6300 rpm | 5 samples (0.5 s) |
-| battery_temp | 60 °C | 58 °C | 3 samples (3 s) |
+When it's full, the oldest frame is dropped:
+- blocking would make the sensor miss its sample time
+- dropping the new frame would leave only old data in the queue
+- for a car the newest reading matters most
 
-A signal with no valid frame for 3.5 periods is marked **stale** (sensor or bus failure).
+Every drop is counted. `pop()` waits on a condition variable with a predicate, so it doesn't spin and handles spurious wakeups. `close()` wakes the consumer for shutdown.
 
-## 6. Telemetry
+## SocketCAN
 
-Every 100 ms the processor sends one UDP datagram with the complete current state (values, alert flags, counters, latency percentiles, last 5 alerts) in a line-based text format. Sending state rather than events makes packet loss harmless — the next datagram replaces a lost one — and the text format can be inspected with `nc -ul 9000`. Unknown record types are ignored, so old dashboards keep working with newer simulators.
+Linux exposes CAN interfaces as sockets: `write()` sends a frame, `read()` receives one. The sending and receiving sides use two separate sockets, because a raw CAN socket doesn't get its own frames back (like two ECUs on the same bus). The receive socket has a kernel filter for IDs 0x100-0x102 and turns on `SO_RXQ_OVFL`, so the kernel reports how many frames it dropped.
 
-## 7. Measuring latency
+## Processor
 
-Each frame carries its sampling time; the processor records `now − sample time` after the alert check. Values go into a log-linear histogram (exact below 128 µs, ≤1.6 % bucket width above) so a 10-minute run at hundreds of thousands of frames per second needs a fixed 30 KB rather than gigabytes of samples. 32-bit timestamp wrap-around (every ~71 min) is handled by unsigned subtraction.
+For every frame:
+1. decode and check ID, length and CRC
+2. check the counter for gaps
+3. latency = now - sample timestamp
+4. moving average (keeps a running sum, recomputed exactly once per window to get rid of rounding error)
+5. alert check with hysteresis
 
-## 8. Testing
+Alerts use the filtered value, so one noisy sample can't trigger them. Limits:
 
-- **Unit tests** (GoogleTest) for every module: CRC check value and every single-bit flip, golden frame bytes, saturation, ring buffer order/overflow/close/wake-up, filter maths and long-run precision, every alert boundary and hysteresis, histogram bucket edges, telemetry round trip and malformed input, CLI parsing.
-- **Pipeline tests** with real threads: no loss at moderate load; under overload every frame is either processed or counted as dropped (`received + dropped == sent`); alerts raise exactly once; stop is fast even with a 1 Hz sensor.
-- **SocketCAN tests** on `vcan0` (skipped when the interface is missing; a dedicated CI job creates it).
-- **Stress tests** (`stress_tests`, duration from `VSIM_STRESS_SECONDS`): 4 producers × 2 consumers on a 16-slot buffer, the full pipeline under overload, and 50 start/stop cycles — run under ThreadSanitizer, including a 10-minute run.
-- **CI:** GCC, Clang and Apple Clang with `-Werror`, ThreadSanitizer, AddressSanitizer + UBSan, and SocketCAN on `vcan0`.
+| Signal | On above | Off below |
+|---|---|---|
+| speed | 200 km/h | 195 km/h |
+| RPM | 6500 | 6300 |
+| battery temp | 60 °C | 58 °C |
 
-## 9. Milestones
+A signal with no valid frame for 3.5 periods is marked stale.
 
-| Week | Deliverable | Status |
-| --- | --- | --- |
-| 1 | CMake skeleton, first unit test, this document | done |
-| 2 | Sensor simulator threads | done |
-| 3 | Ring buffer + producer/consumer; vcan transport | done |
-| 4 | Filtering and alert logic with full test coverage | done |
-| 5 | UDP dashboard, GitHub Actions, README with demo | done |
+## Latency
 
-## 10. Possible extensions
+Uses `steady_clock`, which never jumps, so differences are always meaningful. Only the low 32 bits go in the frame; unsigned subtraction handles the wrap (every ~71 minutes). Results go into a histogram instead of a list: exact below 128 µs, buckets at most ~1.6% wide above that. It takes a fixed 30 KB no matter how long the run is, which matters for the 10 minute stress test.
 
-- Batch pops (take all queued frames under one lock) to raise peak throughput.
-- A lock-free single-producer/single-consumer queue per sensor, compared against the mutex version.
-- DBC file parsing instead of hard-coded signal definitions; CAN FD (64-byte frames).
-- Replay of a recorded `candump` log as the sensor source.
+## Telemetry
+
+Every 100 ms the processor sends the full current state over UDP. Since each packet has everything, losing one doesn't matter, the next one replaces it. With TCP the simulator could end up waiting on a stuck dashboard. The format is plain text so `nc -ul 9000` shows it.
+
+## Shutdown
+
+Ctrl+C only sets a `volatile sig_atomic_t` flag (that's about all a signal handler can safely do). The main thread sees it and then:
+1. stops the sensors and joins them
+2. closes the bus, which wakes the processor
+3. the processor handles what's left in the queue, then exits and gets joined
+
+Closing the bus before the sensors stop would make their last sends fail. Joining the processor before closing the bus would hang forever.
+
+## Testing
+
+- Unit tests for each module, including every alert boundary
+- Pipeline tests with real threads; under overload `received + dropped == sent` has to hold
+- SocketCAN tests when vcan0 exists (CI creates it)
+- Stress tests under ThreadSanitizer: 4 producers and 2 consumers on a 16-slot buffer, the full pipeline overloaded, and 50 start/stop cycles. A 10 minute run was clean.
+
+## Limitations
+
+- One processor thread, and one lock for every push and pop
+- Signal definitions are hard-coded
+- No CAN FD
+- The performance numbers in the README come from one cloud VM
