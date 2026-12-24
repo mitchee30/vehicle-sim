@@ -61,18 +61,23 @@ TEST(SensorTest, SendsFramesAtTheConfiguredRate) {
     SensorConfig config{SignalType::VehicleSpeed, 200.0, 0.0};  // 200 Hz, no noise
     ValueSource constant = [](SignalType, double) { return 123.0; };
 
+    const auto started = std::chrono::steady_clock::now();
     std::thread sensor(runSensor, std::cref(config), std::cref(constant), std::ref(bus), std::ref(stop),
                        std::ref(stats), SensorOptions{});
     std::this_thread::sleep_for(500ms);
+    const auto ranFor = std::chrono::steady_clock::now() - started;
     stop.requestStop();
     sensor.join();
 
-    // 0.5 s at 200 Hz = 100 periods. A busy machine may wake up late and
-    // skip samples, but every period is either sent or counted as missed,
-    // because the schedule is on absolute deadlines.
+    // 200 Hz is one period every 5 ms, so 0.5 s is about 100 periods. A busy
+    // machine may wake the sensor late and skip samples, but every period is
+    // either sent or counted as missed, because the schedule is on absolute
+    // deadlines. sleep_for can also oversleep on a busy CI runner, so the upper
+    // bound uses the time that actually passed instead of the 500 ms asked for.
+    const auto ranForMs = std::chrono::duration_cast<std::chrono::milliseconds>(ranFor).count();
     const std::uint64_t periods = stats.sent.load() + stats.missedDeadlines.load();
     EXPECT_GE(periods, 80u);
-    EXPECT_LE(periods, 110u);
+    EXPECT_LE(periods, static_cast<std::uint64_t>(ranForMs) / 5 + 3) << "ran for " << ranForMs << " ms";
     EXPECT_GE(stats.sent.load(), 20u);
     EXPECT_EQ(stats.sendFailures.load(), 0u);
 
